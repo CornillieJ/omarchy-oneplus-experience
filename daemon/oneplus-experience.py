@@ -33,6 +33,9 @@ SOCKET_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.
 CONFIG_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "oneplus-experience", "config.json")
 
 DEVICE_POLL_S = 4.0
+# With BlueZ events arriving, polling is only a safety net.
+EVENT_POLL_S = 300.0
+WRITE_RETRY_S = 0.5
 BATTERY_REFRESH_S = 60.0
 LOW_BATTERY_STEPS = (20, 10, 5)
 
@@ -149,8 +152,67 @@ def save_config(cfg: dict) -> None:
     os.replace(tmp, CONFIG_PATH)
 
 
+NOT_BUDS: set[str] = set()
+
+
 def is_oppo_device(mac: str) -> bool:
-    return SPP_UUID in bluetoothctl("info", mac).lower()
+    if mac in NOT_BUDS:
+        return False
+    if SPP_UUID in bluetoothctl("info", mac).lower():
+        return True
+    NOT_BUDS.add(mac)
+    return False
+
+
+class BluezEvents:
+    """One long-running bluetoothctl whose [CHG] lines say when a device connects or drops."""
+
+    CHANGE = re.compile(r"Device [0-9A-F:]{17} Connected: (yes|no)")
+    RESPAWN_S = 30.0
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.buf = b""
+        self.next_spawn = 0.0
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def fileno(self) -> int | None:
+        if not self.alive() and time.monotonic() >= self.next_spawn:
+            self.spawn()
+        return self.proc.stdout.fileno() if self.alive() else None
+
+    def spawn(self) -> None:
+        self.next_spawn = time.monotonic() + self.RESPAWN_S
+        try:
+            # An interactive bluetoothctl registers a pairing agent unless told not to,
+            # and that would answer pairing requests meant for the desktop's own.
+            self.proc = subprocess.Popen(["bluetoothctl", "--agent", "off"], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+            self.buf = b""
+        except OSError:
+            self.proc = None
+
+    def changed(self) -> bool:
+        """Drain what bluetoothctl printed; True if a connection changed."""
+        try:
+            data = os.read(self.proc.stdout.fileno(), 65536)
+        except BlockingIOError:
+            return False
+        if not data:
+            self.proc.wait()
+            self.proc = None
+            return True
+        self.buf = (self.buf + data)[-65536:]
+        *lines, self.buf = re.split(rb"[\r\n]", self.buf)
+        return any(self.CHANGE.search(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l.decode("utf-8", "replace")))
+                   for l in lines)
+
+    def close(self) -> None:
+        if self.alive():
+            self.proc.terminate()
 
 
 def find_device(cfg: dict) -> tuple[str | None, str, bool]:
@@ -180,6 +242,9 @@ class Daemon:
         self.last_poll = 0.0
         self.last_battery = 0.0
         self.pending_refresh = 0.0
+        self.events = BluezEvents()
+        self.last_write: dict[int, bytes] = {}
+        self.retry: tuple[float, int] | None = None
         self.alerted: dict[str, int] = {}
         self.announced = False
         self.reset_state()
@@ -279,6 +344,8 @@ class Daemon:
             raise OSError("earbuds are not linked")
         self.seq = (self.seq % 0xEF) + 1
         self.sock.sendall(encode(cmd, self.seq, payload))
+        if cmd in (SET_ANC, SET_FEATURE, SET_EQ):
+            self.last_write[cmd] = payload
 
     def open_link(self, mac: str) -> bool:
         channels = [self.cfg["channel"]] if self.cfg.get("channel") else []
@@ -402,7 +469,13 @@ class Daemon:
                 # Mode, wear and link changes arrive in several shapes; a re-read is exact.
                 self.pending_refresh = time.monotonic() + 0.3
         elif cmd in (0x8404, 0x8403, 0x8406):
-            self.pending_refresh = time.monotonic() + 0.2
+            sent = cmd & 0x7FFF
+            if p[:1] == b"\x0e" and sent in self.last_write and not self.retry:
+                # The buds refuse writes until the notification subscription lands, right after linking.
+                self.retry = (time.monotonic() + WRITE_RETRY_S, sent)
+            else:
+                self.last_write.pop(sent, None)
+                self.pending_refresh = time.monotonic() + 0.2
 
     def set_noise(self, p: bytes) -> None:
         at = p.find(b"\x01\x01")
@@ -526,9 +599,16 @@ class Daemon:
         try:
             while True:
                 now = time.monotonic()
-                if now - self.last_poll >= DEVICE_POLL_S:
+                if now - self.last_poll >= self.poll_interval():
                     self.last_poll = now
                     self.poll_device()
+                if self.sock and self.retry and now >= self.retry[0]:
+                    cmd = self.retry[1]
+                    payload = self.last_write.pop(cmd, None)
+                    if payload is not None:
+                        self._safe(lambda: self.send(cmd, payload))
+                        self.last_write.pop(cmd, None)
+                    self.retry = None
                 if self.sock and self.pending_refresh and now >= self.pending_refresh:
                     self.pending_refresh = 0.0
                     self._safe(self.query_state)
@@ -536,8 +616,11 @@ class Daemon:
                     self.last_battery = now
                     self._safe(lambda: self.send(Q_BATTERY))
 
-                watch = [server] + ([self.sock] if self.sock else [])
-                ready, _, _ = select.select(watch, [], [], 0.5)
+                events_fd = self.events.fileno()
+                watch = [server] + ([self.sock] if self.sock else []) + ([events_fd] if events_fd is not None else [])
+                ready, _, _ = select.select(watch, [], [], self.wait_time(time.monotonic()))
+                if events_fd is not None and events_fd in ready and self.events.changed():
+                    self.last_poll = 0
                 if self.sock in ready:
                     try:
                         data = self.sock.recv(4096)
@@ -558,12 +641,31 @@ class Daemon:
                 if server in ready:
                     self.serve(server)
         finally:
+            self.events.close()
             self.close_link()
             for path in (SOCKET_PATH, STATUS_PATH):
                 try:
                     os.unlink(path)
                 except FileNotFoundError:
                     pass
+
+    def poll_interval(self) -> float:
+        # Buds that just connected may not take the control link yet, so keep trying until they do.
+        if not self.events.alive() or (self.state["connected"] and not self.sock):
+            return DEVICE_POLL_S
+        return EVENT_POLL_S
+
+    def wait_time(self, now: float) -> float:
+        deadlines = [self.last_poll + self.poll_interval()]
+        if self.sock:
+            deadlines.append(self.last_battery + BATTERY_REFRESH_S)
+            if self.pending_refresh:
+                deadlines.append(self.pending_refresh)
+            if self.retry:
+                deadlines.append(self.retry[0])
+        if not self.events.alive():
+            deadlines.append(self.events.next_spawn)
+        return min(max(0.0, min(deadlines) - now), EVENT_POLL_S)
 
     def _safe(self, fn) -> None:
         try:
