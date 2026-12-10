@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -116,9 +117,11 @@ def log(*args) -> None:
 
 def bluetoothctl(*args: str, timeout: float = 10) -> str:
     try:
-        return subprocess.run(["bluetoothctl", *args], capture_output=True, text=True, timeout=timeout).stdout
+        out = subprocess.run(["bluetoothctl", *args], capture_output=True, text=True, timeout=timeout).stdout
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return ""
+    # bluetoothctl 5.8x colours some device lines even when piped.
+    return re.sub(r"\x1b\[[0-9;]*m", "", out)
 
 
 def load_config() -> dict:
